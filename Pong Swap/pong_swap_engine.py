@@ -28,6 +28,7 @@ from urllib.parse import urlparse
 import cv2
 import numpy as np
 from pong_render_warmup import warm_live_render_path
+from pong_reference_mix import combine_reference_mix, read_reference_mix, remove_reference_mix
 
 from pong_swap_config import (
     CACHE_DIR,
@@ -50,8 +51,8 @@ from pong_swap_lookahead import TrackingLookahead
 from pong_swap_source_quality import highest_quality_video_stream
 from pong_swap_source_pool import StandbySourcePool
 from pong_swap_buffer_policy import render_ahead_ceiling_seconds
-from pong_three_x import ThreeXRenderer, MAX_THREE_X_FACES
-from pong_tiktok_restorer import ADAPTIVE_512_PROFILE, THREE_X_PROFILES
+from pong_three_x import ThreeXRenderer, MAX_THREE_X_FACES, RestorerLadder, ladder_rung_for, restorer_ready, playback_buffer
+from pong_tiktok_restorer import ADAPTIVE_512_PROFILE, ADAPT_PROFILES, THREE_X_PROFILES
 from pong_acquisition_budget import AcquisitionBudget
 from pong_multi_face import (MAX_MULTI_FACES, MultiFaceConsensus, MultiVideoSources,
                             choose_multi_face, acquisition_probe_step, multi_video_key)
@@ -2596,6 +2597,61 @@ def _time_normalized_current_weight(
     return float(np.clip(1.0 - history_weight, 0.0, 1.0))
 
 
+def _timeline_faithful_enabled() -> bool:
+    """Rollback switch for the timestamp-faithful output timeline (shared-path-20261130)."""
+    return os.environ.get("PONG_TIMELINE_FAITHFUL", "1") == "1"
+
+
+def _nominal_source_fps(average_rate: Any, base_rate: Any) -> float:
+    """Frame cadence of the output grid for one source.
+
+    A mostly constant-rate source that skips slots (variable frame rate, frozen
+    frames, dropped duplicates) reports an AVERAGE rate below its real cadence.
+    Presenting processed frames on a uniform average-rate grid then drifts
+    against the original picture: measured with numbered frames, a 0.5 s hold in
+    a 10 s clip put the processed frame up to 200 ms late and 298 ms early.
+    Use the nominal cadence for such sources; skipped slots are held, exactly as
+    the original shows them. Anything else keeps the prior average-rate choice.
+    """
+    def number(value: Any) -> float:
+        try:
+            result = float(value or 0.0)
+        except (TypeError, ValueError, OverflowError, ZeroDivisionError):
+            return 0.0
+        return result if math.isfinite(result) and result > 0 else 0.0
+
+    average, base = number(average_rate), number(base_rate)
+    if not average:
+        return max(1.0, base if 0 < base <= 240.0 else 30.0)
+    if _timeline_faithful_enabled() and average * 1.002 < base <= average * 1.25 and base <= 120.0:
+        return base
+    return max(1.0, average)
+
+
+def _timeline_origin_seconds(container: Any) -> float:
+    """Media-time origin for sources whose players rebase the timeline to zero.
+
+    MPEG-TS and HLS timestamps rarely start at zero (1.4 s and 10 s are common
+    packager origins) while the player's clock does. Seek targets and start
+    comparisons are in player time, so they must be offset by the container's
+    start time. Progressive MP4/WebM players keep stored timestamps: no offset.
+    """
+    if not _timeline_faithful_enabled():
+        return 0.0
+    try:
+        names = set(str(getattr(getattr(container, "format", None), "name", "") or "").split(","))
+        if not names & {"hls", "applehttp", "mpegts"}:
+            return 0.0
+        raw = container.start_time
+        if raw is None:
+            return 0.0
+        origin = float(raw) / 1_000_000.0
+    except Exception:
+        return 0.0
+    # A sane packager origin only; never trust wrapped or corrupt values.
+    return origin if math.isfinite(origin) and 0.0 < origin < 360_000.0 else 0.0
+
+
 def _quality_preserving_output_cadence(source_fps: float, maximum_fps: float = 0.0):
     """Bound workload with uniform source-frame selection, never blended faces.
 
@@ -4696,6 +4752,12 @@ class SwapSession:
     source_fps: float = 0.0
     source_frame_stride: int = 1
     cadence_skipped_frames: int = 0
+    # Timestamp-faithful output timeline (shared-path-20261130).
+    timeline_origin_seconds: float = 0.0
+    timeline_hold_frames: int = 0
+    timeline_late_frames: int = 0
+    timeline_rebases: int = 0
+    timeline_seek_retries: int = 0
     created_at: float = field(default_factory=time.time)
     started_at: float = 0.0
     models_ready_at: float = 0.0
@@ -4708,6 +4770,7 @@ class SwapSession:
     # A seek can present this high-quality, exact-timeline transformed frame while Android
     # is still probing/decoding the growing fMP4. It is populated only for seek
     # sessions and never substitutes for the continuous encoded stream.
+    grid_rejected_frames: int = 0
     first_rendered_frame_webp: bytes = field(default=b"", repr=False)
     first_rendered_frame_pending: bool = False
     first_rendered_frame_ready_at: float = 0.0
@@ -4969,6 +5032,7 @@ class SwapSession:
             "encoderStartedAt": self.encoder_started_at,
             "firstSourceFrameAt": self.first_source_frame_at,
             "firstTransformedFrameAt": self.first_transformed_frame_at,
+            "gridRejectedFrames": self.grid_rejected_frames,
             "firstRenderedFrameReady": bool(self.first_rendered_frame_webp),
             "firstRenderedFrameReadyAt": self.first_rendered_frame_ready_at,
             "firstRenderedFrameTransformed": self.first_rendered_frame_transformed,
@@ -5029,6 +5093,14 @@ class SwapSession:
             "sourceFps": self.source_fps or self.fps,
             "sourceFrameStride": self.source_frame_stride,
             "cadenceSkippedFrames": self.cadence_skipped_frames,
+            "timeline": {
+                "policy": "source-timestamp-slots-v1" if _timeline_faithful_enabled() else "frame-count",
+                "originSeconds": round(float(self.timeline_origin_seconds), 6),
+                "holdFrames": int(self.timeline_hold_frames),
+                "lateFrames": int(self.timeline_late_frames),
+                "rebases": int(self.timeline_rebases),
+                "seekRetries": int(self.timeline_seek_retries),
+            },
             "cadencePolicy": "uniform-full-quality" if self.source_frame_stride > 1 else "source-rate",
             "duration": self.source_duration,
             "prefetch": self.prefetch,
@@ -5138,6 +5210,7 @@ class PongSwapEngine:
         self._lock = threading.RLock()
         self._sessions_lock = threading.RLock()
         self._models = None
+        self._recent_foreground_swapper = (0.0, None)
         self._vm = None
         self._enhancer_session = None
         self._enhancer_batch_max = 6
@@ -5273,6 +5346,8 @@ class PongSwapEngine:
                 try:
                     if stop_worker:
                         result["value"] = True
+                    elif getattr(self, '_cuda_context_error', ''):
+                        raise RuntimeError('CUDA context recovery is pending: ' + self._cuda_context_error)
                     elif queue_cancel_event is not None and queue_cancel_event.is_set():
                         self._gpu_worker_cancelled_before_start += 1
                         result["value"] = cancelled_value
@@ -5293,6 +5368,9 @@ class PongSwapEngine:
                                 row["queueSeconds"] += max(0.,execution_start-result.get("queuedAt",execution_start))
                                 row["executionSeconds"] += elapsed
                 except BaseException as exc:
+                    from pong_cuda_failure import cuda_mapping_failure
+                    if cuda_mapping_failure(exc):
+                        self._cuda_context_error = str(exc)
                     result["error"] = exc
                 finally:
                     self._gpu_worker_inflight = 0
@@ -5754,6 +5832,7 @@ class PongSwapEngine:
             except FileNotFoundError:
                 pass
 
+        remove_reference_mix(face.id)
         # Deepest first, stopping at the root and preserving any directory
         # containing a non-image note or an unrelated approved identity.
         for parent in sorted(parent_candidates, key=lambda value: len(value.parts), reverse=True):
@@ -5810,7 +5889,7 @@ class PongSwapEngine:
         with torch.cuda.stream(stream):
             for restorer in restorer_models(config):
                 if (config.get("runtime", {}).get("tiktokRestorerProfile") == ADAPTIVE_512_PROFILE
-                        or (config.get('runtime', {}).get('tiktokRestorerProfile') == 'tiktok-3x-adapt'
+                        or (config.get('runtime', {}).get('tiktokRestorerProfile') in ADAPT_PROFILES
                             and restorer != selected_physical)):
                     # A missing 256 plan must not compile on the shared playback
                     # worker. Reuse cached native plans or the existing CUDA graph.
@@ -6248,6 +6327,9 @@ class PongSwapEngine:
                         self._warm_error = f"Model teardown failed: {type(exc).__name__}: {exc}"
                         return
                 if self._vm is not None:
+                    expressions = getattr(self._vm, '_expression_anchors', None)
+                    if expressions is not None:
+                        expressions.close()
                     finish=getattr(self._vm,'_pong_finish',None)
                     if finish is not None:finish.close()
                     shutdown_workers = getattr(self._vm, "shutdown_background_workers", None)
@@ -6257,6 +6339,7 @@ class PongSwapEngine:
                         except Exception:
                             pass
                 self._models = None
+                self._recent_foreground_swapper = (0.0, None)
                 self._vm = None
                 self._landmark106 = None
                 classifier = getattr(self, "_presentation_classifier", None)
@@ -6552,19 +6635,28 @@ class PongSwapEngine:
             pass
         return len(speculative)
 
-    def _reconcile_idle_model_residency(self, exclude_session_id: str = "") -> None:
+    def _reconcile_idle_model_residency(
+        self, exclude_session_id: str = "", recent_profile_swapper=None, foreground_at: float = 0.0
+    ) -> None:
         """Release only unused model/allocator state on the GPU owner thread."""
-        if (
-            self._active_session_count(exclude_session_id=exclude_session_id) != 0
-            or self._models is None
-        ):
-            return
+        active = self._active_session_count(exclude_session_id=exclude_session_id)
         with self._lock:
+            if self._models is None:
+                return
+            # The last session to retire can be a cancelled prediction. Remember
+            # the foreground selection even when another producer delays cleanup.
+            last_at, last_swapper = getattr(self, "_recent_foreground_swapper", (0.0, None))
+            if recent_profile_swapper and foreground_at >= last_at:
+                self._recent_foreground_swapper = (foreground_at, recent_profile_swapper)
+                last_swapper = recent_profile_swapper
+            if active:
+                return
             current_config = self._config
             runtime = current_config["runtime"]
             self._model_residency = self._models.reconcile_production_residency(
                 current_config["parameters"],
                 retained_restorers=self._session_restorers(current_config),
+                recent_profile_swapper=last_swapper,
                 minimum_free_mib=runtime.get("prefetchMinFreeMiB", 1536),
                 preview_lru_limit=runtime.get("previewModelLruLimit", 0),
             )
@@ -6749,42 +6841,7 @@ class PongSwapEngine:
 
     def _frame_tensor(self, rgb: np.ndarray):
         torch = self._torch
-        array = np.ascontiguousarray(rgb, dtype=np.uint8)
-        if os.environ.get("PONG_PINNED_UPLOAD", "0") != "1":
-            return torch.from_numpy(array).to("cuda").permute(2, 0, 1)
-        # perf-audit-20261101: the pageable `.to("cuda")` of a full 1080p frame
-        # measured ~7.5 ms per frame on the render thread (synchronous staging
-        # copy by the driver). Stage through a small ring of pinned buffers and
-        # issue the device copy asynchronously on the current stream instead;
-        # a slot is reused only after its previous copy has completed.
-        lock = getattr(self, "_upload_ring_lock", None)
-        if lock is None:
-            lock = self._upload_ring_lock = threading.Lock()
-        with lock:
-            ring = getattr(self, "_upload_ring", None)
-            if ring is None:
-                ring = self._upload_ring = {"buffers": [None] * 3, "events": [None] * 3, "next": 0}
-            index = ring["next"]
-            ring["next"] = (index + 1) % 3
-            buffer = ring["buffers"][index]
-            try:
-                if buffer is None or tuple(buffer.shape) != array.shape:
-                    buffer = torch.empty(array.shape, dtype=torch.uint8, pin_memory=True)
-                    ring["buffers"][index] = buffer
-                    ring["events"][index] = None
-                event = ring["events"][index]
-                if event is not None:
-                    event.synchronize()
-                buffer.numpy()[...] = array
-                device = buffer.to("cuda", non_blocking=True)
-                event = torch.cuda.Event()
-                event.record(torch.cuda.current_stream())
-                ring["events"][index] = event
-                return device.permute(2, 0, 1)
-            except Exception:
-                ring["buffers"][index] = None
-                ring["events"][index] = None
-                return torch.from_numpy(array).to("cuda").permute(2, 0, 1)
+        return torch.from_numpy(np.ascontiguousarray(rgb, dtype=np.uint8)).to("cuda").permute(2, 0, 1)
 
     def _warm_frame_enhancer(self, config: dict[str, Any] | None = None) -> None:
         if self._enhancer_session is not None:
@@ -7147,6 +7204,15 @@ class PongSwapEngine:
             )
             self._last_target_detector = alternate
         scores = getattr(self._models, "_last_detect_scores", None)
+        if recover and len(kpss) == 0 and recognize and hasattr(img_chw, 'shape'):
+            from pong_closeup_detection import detect_with_context
+            kpss, scores = detect_with_context(
+                self._models, img_chw,
+                score=max(DetectionCalibration.MINIMUM, min(1., float(detector_score))),
+                max_faces=max(1, int(max_faces or effective_config["runtime"].get("maximumFaces", 1))))
+            if len(kpss):
+                self._last_target_detector = 'Retinaface'
+                self._context_face_recoveries = getattr(self, '_context_face_recoveries', 0) + len(kpss)
         self._detect_score_lookup = (
             {
                 np.asarray(points, dtype=np.float32).tobytes(): float(value)
@@ -7211,10 +7277,19 @@ class PongSwapEngine:
     ) -> Path:
         effective_config = self._config if config is None else config
         profile_key = self._embedding_profile_key(effective_config)
+        mix = self._approved_reference_mix(face.id, effective_config)
+        if mix is not None:
+            profile_key += ":mix-v1:" + mix.revision
         digest = hashlib.sha256(
             f"{face.id}|{profile_key}".encode("utf-8")
         ).hexdigest()[:20]
         return self._embedding_cache_dir / f"{_slug(face.name)}-{digest}.npy"
+
+    @staticmethod
+    def _approved_reference_mix(face_id, config):
+        if config["parameters"].get("MergeTextSel", "Mean") == "Mean":
+            return read_reference_mix(face_id)
+        return None
 
     def _embedding_key_lock(self, key: tuple[str, str]) -> threading.Lock:
         with self._embedding_key_locks_guard:
@@ -7303,10 +7378,12 @@ class PongSwapEngine:
             except (OSError, ValueError):
                 pass
             if merged is None:
+                mix = self._approved_reference_mix(face_id, effective_config)
                 merged = self.embedding_from_images(
-                    face.files,
+                    mix.files if mix is not None else face.files,
                     effective_config,
                     queue_cancel_event=queue_cancel_event,
+                    **({"source_weights": mix.weights} if mix is not None else {}),
                 )
                 if merged is None or (
                     queue_cancel_event is not None and queue_cancel_event.is_set()
@@ -7865,6 +7942,7 @@ class PongSwapEngine:
         config: dict[str, Any] | None = None,
         *,
         queue_cancel_event: threading.Event | None = None,
+        source_weights: tuple[float, ...] | None = None,
     ) -> np.ndarray | None:
         """Build one source identity from local, explicitly approved images."""
         return self._run_gpu_work(
@@ -7876,6 +7954,7 @@ class PongSwapEngine:
             work_label="embedding-images",
             config=config,
             cancel_event=queue_cancel_event,
+            **({"source_weights": source_weights} if source_weights is not None else {}),
         )
 
     @staticmethod
@@ -7901,13 +7980,15 @@ class PongSwapEngine:
         config: dict[str, Any] | None = None,
         *,
         cancel_event: threading.Event | None = None,
+        source_weights: tuple[float, ...] | None = None,
     ) -> np.ndarray:
         """Build an identity on the persistent GPU execution owner."""
         effective_config = self._config if config is None else config
         self.warm(config=effective_config)
         embeddings = []
+        usable_weights = []
         with self._lock:
-            for path in files:
+            for index, path in enumerate(files):
                 if cancel_event is not None and cancel_event.is_set():
                     raise RuntimeError("embedding preparation cancelled")
                 bgr = cv2.imread(str(path))
@@ -7922,11 +8003,15 @@ class PongSwapEngine:
                     )
                     if detected and detected[0][2] is not None:
                         embeddings.append(np.asarray(detected[0][2], dtype=np.float32))
+                        if source_weights is not None:
+                            usable_weights.append(source_weights[index])
                         break
             if not embeddings:
                 raise ValueError("No usable face was detected in the approved source image(s)")
             if len(embeddings) == 1:
                 merged = embeddings[0]
+            elif source_weights is not None:
+                merged = combine_reference_mix(embeddings, usable_weights)
             else:
                 from rope.EmbeddingMerge import combine
 
@@ -9161,7 +9246,7 @@ class PongSwapEngine:
         """Run the exact frame path and download it on the GPU owner thread."""
         if (os.environ.get('PONG_SINGLE_PATCH','1') == '1'
                 and kwargs.get('temporal_context') is not None
-                and kwargs.get('config',{}).get('runtime',{}).get('frameReuseCadence') in (3, 4)):
+                and kwargs.get('config',{}).get('runtime',{}).get('frameReuseCadence') in (2, 3, 4)):
             from pong_single_patch import capture_rgb, supported
             if supported(kwargs.get('config',{})):
                 return capture_rgb(self,frame,source_embedding,anchor,kwargs)
@@ -9324,9 +9409,11 @@ class PongSwapEngine:
             if stream is None:
                 raise ValueError("source URL has no decodable video stream")
             start = max(0.0, float(start_seconds or 0.0))
+            # Player time -> container time (HLS/MPEG-TS rarely start at zero).
+            origin = _timeline_origin_seconds(container)
             if start > 0 and stream.time_base:
                 container.seek(
-                    int(start / float(stream.time_base)),
+                    int((start + origin) / float(stream.time_base)),
                     stream=stream,
                     backward=True,
                     any_frame=False,
@@ -9334,14 +9421,14 @@ class PongSwapEngine:
             fallback = None
             frame_duration = 1.0 / max(
                 1.0,
-                float(stream.average_rate or stream.base_rate or 30.0),
+                _nominal_source_fps(stream.average_rate, stream.base_rate),
             )
             for decoded in container.decode(stream):
                 rgb = decoded.to_ndarray(format="rgb24")
                 fallback = rgb
                 if decoded.pts is None or not stream.time_base:
                     return np.ascontiguousarray(rgb)
-                timestamp = float(decoded.pts * stream.time_base)
+                timestamp = float(decoded.pts * stream.time_base) - origin
                 if timestamp + frame_duration >= start:
                     return np.ascontiguousarray(rgb)
             if fallback is not None:
@@ -10226,6 +10313,10 @@ class PongSwapEngine:
         self._release_prefetch_admission(session)
         self._promote_queued_session_work(session)
         self._ensure_session_producer(session)
+        # A fully buffered prefetch may emit no new fragment on promotion, so
+        # the output-loop warm-up hook alone misses the next seek's standby.
+        if session.source_duration > 0 and not session.stop.is_set():
+            self._standby_sources.warm(session.source_url)
         return session
 
     def suspend_session(self, session_id: str) -> SwapSession:
@@ -10419,7 +10510,7 @@ class PongSwapEngine:
         except (TypeError, ValueError, OverflowError):
             return False
         age = int(session.frames) - int(last_exact_frame)
-        if runtime.get('frameReuseCadence') in (3, 4):
+        if runtime.get('frameReuseCadence') in (2, 3, 4):
             max_anchor_frames = int(runtime['frameReuseCadence'])
             if int(session.frames) % max_anchor_frames == 0 and os.environ.get('PONG_ROLLING_CADENCE','1') != '1':
                 return False
@@ -10675,6 +10766,26 @@ class PongSwapEngine:
                 source_candidates = tuple(dict.fromkeys(
                     session.source_candidates or (session.source_url,)
                 ))[:2]
+                # Claim one ready route before launching competing opens.
+                # Otherwise both route threads can consume ready containers,
+                # throwing away the losing lease on every seek.
+                standby_url, standby_container = self._standby_sources.take_any(source_candidates)
+                if standby_container is not None:
+                    with session.lifecycle_lock:
+                        keep_standby = not session.stop.is_set() and not source_open_cancel.is_set()
+                        if keep_standby:
+                            session.container = standby_container
+                            session.source_url = standby_url
+                            session.source_opened_at = time.time()
+                            session.source_decoder_reused = True
+                    if keep_standby:
+                        source_open_result.put_nowait(("ok", standby_container))
+                    else:
+                        standby_container.close()
+                        source_open_result.put_nowait(("stopped", None))
+                    if source_gate_owned:
+                        self._prefetch_source_open_gate.release()
+                    return
                 race_lock = threading.Lock()
                 race_state: dict[str, Any] = {
                     "winner": False,
@@ -10688,12 +10799,7 @@ class PongSwapEngine:
                     candidate_error: BaseException | None = None
                     won = False
                     try:
-                        # A source can now be negotiated while the approved-face
-                        # menu is open, including first playback at time zero.
-                        opened = self._standby_sources.take(candidate_url)
-                        reused = opened is not None
-                        if opened is None:
-                            opened = av.open(candidate_url, timeout=(10.0, 5.0))
+                        opened = av.open(candidate_url, timeout=(10.0, 5.0))
                     except Exception as exc:
                         candidate_error = exc
                     with race_lock:
@@ -10872,7 +10978,17 @@ class PongSwapEngine:
             except (TypeError, ValueError, OverflowError):
                 source_duration = 0.0
             session.source_duration = max(0.0, source_duration)
-            source_fps = max(1.0, float(video_stream.average_rate or video_stream.base_rate or 30.0))
+            # Start the next seek's network negotiation as soon as this visible
+            # VOD is known, overlapping keyframe seeking/first-frame delivery.
+            # The two-entry pool is bounded and never shares an active decoder.
+            if (session.source_duration > 0 and not session.stop.is_set()
+                    and (not session.prefetch or session.activation_requested)):
+                self._standby_sources.warm(session.source_url)
+            # Nominal cadence, not the average: a source that skips slots must not
+            # be re-timed onto a slower uniform grid (shared-path-20261130).
+            source_fps = _nominal_source_fps(video_stream.average_rate, video_stream.base_rate)
+            timeline_origin = _timeline_origin_seconds(container)
+            session.timeline_origin_seconds = timeline_origin
             fps, frame_stride = _quality_preserving_output_cadence(
                 source_fps, session_config['runtime'].get('qualityPreservingMaxFps', 0.0),
             )
@@ -10903,7 +11019,7 @@ class PongSwapEngine:
             if session.start_seconds > 0 and video_stream.time_base:
                 try:
                     container.seek(
-                        int(session.start_seconds / float(video_stream.time_base)),
+                        int((session.start_seconds + timeline_origin) / float(video_stream.time_base)),
                         stream=video_stream, backward=True, any_frame=False,
                     )
                 except Exception:
@@ -10920,8 +11036,10 @@ class PongSwapEngine:
                     video_stream = highest_quality_video_stream(container)
                     if video_stream is None:
                         raise ValueError("source URL has no decodable video stream")
+                    timeline_origin = _timeline_origin_seconds(container)
+                    session.timeline_origin_seconds = timeline_origin
                     container.seek(
-                        int(session.start_seconds / float(video_stream.time_base)),
+                        int((session.start_seconds + timeline_origin) / float(video_stream.time_base)),
                         stream=video_stream, backward=True, any_frame=False,
                     )
             runtime = session_config["runtime"]
@@ -11080,25 +11198,122 @@ class PongSwapEngine:
             def decode_source() -> None:
                 try:
                     eligible_source_frames = 0
+                    # Timestamp-faithful timeline (shared-path-20261130). The encoder
+                    # is fed a constant-rate grid, so the frame placed in each output
+                    # slot must be the one the ORIGINAL shows at that instant: slots
+                    # are assigned from each frame's own timestamp, skipped slots hold
+                    # the prior frame, and no original frame is dropped at stride 1.
+                    faithful = _timeline_faithful_enabled()
+                    frame_seconds = 1.0 / source_fps
+                    output_seconds = frame_seconds * frame_stride
+                    max_hold_slots = int(math.ceil(10.0 / output_seconds))
+                    anchor_media = None
+                    next_slot = 0
+                    held_frame = None
+                    held_timeline = 0.0
+                    pre_start = None
+                    reseek = {"target": None, "count": 0}
+
+                    def source_frames():
+                        # Restartable decode: a container without a keyframe index
+                        # (raw MPEG-TS) can land AFTER the requested start. The
+                        # consumer then asks for an earlier seek, at most three times.
+                        while True:
+                            for item in container.decode(video_stream):
+                                yield item
+                                if reseek["target"] is not None:
+                                    break
+                            else:
+                                return
+                            target = reseek["target"]
+                            reseek["target"] = None
+                            try:
+                                container.seek(
+                                    int((target + timeline_origin) / float(video_stream.time_base)),
+                                    stream=video_stream, backward=True, any_frame=False,
+                                )
+                            except Exception:
+                                return
+
                     decode_started = time.perf_counter()
-                    for decoded in container.decode(video_stream):
+                    for decoded in source_frames():
                         session.decode_seconds += time.perf_counter() - decode_started
                         session.decoded_frames += 1
                         if decode_stop.is_set() or session.stop.is_set():
                             break
                         timeline_seconds = None
+                        media_seconds = None
                         if decoded.pts is not None and video_stream.time_base:
-                            timestamp = float(decoded.pts * video_stream.time_base)
-                            if timestamp + (1.0 / source_fps) < session.start_seconds:
+                            timestamp = float(decoded.pts * video_stream.time_base) - timeline_origin
+                            if faithful:
+                                if anchor_media is None:
+                                    if timestamp + frame_seconds <= session.start_seconds + 1e-6:
+                                        # Entirely before the start. Remember the newest:
+                                        # when the next frame begins after the start (a
+                                        # held stretch) this is what the original shows.
+                                        pre_start = decoded
+                                        decode_started = time.perf_counter()
+                                        continue
+                                    if timestamp > session.start_seconds + 0.5 * frame_seconds:
+                                        if pre_start is not None:
+                                            first_frame = pre_start.to_ndarray(format="rgb24")
+                                            pre_start = None
+                                            if not publish_decoded((first_frame, 0.0, time.perf_counter())):
+                                                break
+                                            anchor_media = session.start_seconds
+                                            next_slot = 1
+                                            held_frame, held_timeline = first_frame, 0.0
+                                        elif (session.start_seconds > 0 and reseek["count"] < 3
+                                                and timestamp > session.start_seconds + max(0.25, 2.0 * frame_seconds)):
+                                            # Landed past the start: retry from earlier.
+                                            reseek["count"] += 1
+                                            reseek["target"] = max(0.0, session.start_seconds - (
+                                                2.5, 8.0, session.start_seconds)[reseek["count"] - 1])
+                                            session.timeline_seek_retries += 1
+                                            decode_started = time.perf_counter()
+                                            continue
+                                before_start = False
+                            else:
+                                before_start = timestamp + (1.0 / source_fps) < session.start_seconds
+                            if before_start:
                                 decode_started = time.perf_counter()
                                 continue
                             timeline_seconds = max(0.0, timestamp - session.start_seconds)
-                        take_frame = eligible_source_frames % frame_stride == 0
-                        eligible_source_frames += 1
-                        if not take_frame:
-                            session.cadence_skipped_frames += 1
-                            decode_started = time.perf_counter()
-                            continue
+                            media_seconds = timestamp
+                        hold_slots = 0
+                        if not faithful or media_seconds is None:
+                            take_frame = eligible_source_frames % frame_stride == 0
+                            eligible_source_frames += 1
+                            if not take_frame:
+                                session.cadence_skipped_frames += 1
+                                decode_started = time.perf_counter()
+                                continue
+                        else:
+                            if anchor_media is None:
+                                anchor_media = media_seconds
+                                pre_start = None
+                            fine_slot = max(0, int(round((media_seconds - anchor_media) / frame_seconds)))
+                            slot = fine_slot // frame_stride
+                            if slot < next_slot:
+                                if frame_stride > 1:
+                                    # This output slot is already filled: the designed
+                                    # whole-number cadence, unchanged.
+                                    session.cadence_skipped_frames += 1
+                                    decode_started = time.perf_counter()
+                                    continue
+                                # Never drop an original frame: present it in the next
+                                # slot. A later skipped slot absorbs the lateness.
+                                session.timeline_late_frames += 1
+                                slot = next_slot
+                            hold_slots = slot - next_slot
+                            if hold_slots > max_hold_slots:
+                                # Wrapped or corrupt timestamps: re-anchor rather than
+                                # emit an unbounded run of held frames.
+                                session.timeline_rebases += 1
+                                anchor_media = media_seconds - next_slot * output_seconds
+                                hold_slots = 0
+                                slot = next_slot
+                            next_slot = slot + 1
                         conversion_started = time.perf_counter()
                         frame = decoded.to_ndarray(format="rgb24")
                         session.rgb_conversion_seconds += time.perf_counter() - conversion_started
@@ -11108,8 +11323,25 @@ class PongSwapEngine:
                                     mask_motion_preflight.result()
                                 )
                                 mask_preflight_ready.set()
-                        if not publish_decoded((frame, timeline_seconds, time.perf_counter())):
+                        published = True
+                        if hold_slots and held_frame is not None:
+                            # The original shows the prior frame during these slots.
+                            for held_index in range(hold_slots):
+                                if not publish_decoded((
+                                    held_frame.copy(),
+                                    held_timeline + (held_index + 1) * output_seconds,
+                                    time.perf_counter(),
+                                )):
+                                    published = False
+                                    break
+                                session.timeline_hold_frames += 1
+                        if not published or not publish_decoded((frame, timeline_seconds, time.perf_counter())):
                             break
+                        held_frame = frame
+                        held_timeline = (
+                            float(timeline_seconds) if timeline_seconds is not None
+                            else held_timeline + output_seconds
+                        )
                         decode_started = time.perf_counter()
                 except Exception as exc:
                     if not decode_stop.is_set() and not session.stop.is_set():
@@ -11234,7 +11466,7 @@ class PongSwapEngine:
                 # Checking every exact anchor keeps the all-face identity gate
                 # at 5 Hz while the intervening frames retain fail-closed
                 # geometric, appearance, and optical-flow guards.
-                if runtime.get('frameReuseCadence') in (3, 4):
+                if runtime.get('frameReuseCadence') in (2, 3, 4):
                     full_anchor_frames_for_identity = int(runtime['frameReuseCadence'])
                 identity_interval = min(
                     configured_identity_interval,
@@ -11381,10 +11613,10 @@ class PongSwapEngine:
                 # calculation. The helper is bounded, validates frame/track
                 # ownership, and stays disabled for cheap small-frame work.
                 tracking_lookahead = TrackingLookahead(_track_landmarks_lk,
-                    minimum_pixels=0 if runtime.get('frameReuseCadence') in (3, 4) else 1_500_000)
+                    minimum_pixels=0 if runtime.get('frameReuseCadence') in (2, 3, 4) else 1_500_000)
                 frame_motion = (FaceMotionReuse(_full_frame_reuse_appearance_is_safe,
                     _plan_prior_swap_residual, _landmark_span)
-                    if runtime.get('frameReuseCadence') in (3, 4) else None)
+                    if runtime.get('frameReuseCadence') in (2, 3, 4) else None)
                 if frame_motion is not None and os.environ.get('PONG_SINGLE_PATCH','1') == '1':
                     from pong_single_patch import SinglePatchMotion
                     frame_motion=SinglePatchMotion(self,temporal_context,session_config,
@@ -11402,7 +11634,10 @@ class PongSwapEngine:
                     )
                     return rendered, time.perf_counter() - started
 
+                remembered_motion_transformed = False
+
                 def emit_pending_output(record: dict[str, Any]) -> None:
+                    nonlocal remembered_motion_transformed
                     rendered = record.get("result")
                     render_seconds = 0.0
                     future = record.get("future")
@@ -11414,6 +11649,16 @@ class PongSwapEngine:
                         raise RuntimeError("temporal residual render returned no frame")
                     if session.stop.is_set():
                         return
+                    if record.get("repeatMotion"):
+                        record["transformed"] = record["transformed"] and remembered_motion_transformed
+                    if record.get("gridLandmarks"):
+                        from pong_output_guard import screen_output
+                        rendered = screen_output(rendered, record)
+                        if record.get("gridRejected"):
+                            session.grid_rejected_frames += 1
+                    if record.get("rememberMotionFrame"):
+                        motion_store.remember(rendered)
+                        remembered_motion_transformed = record["transformed"]
                     contiguous_output = np.ascontiguousarray(rendered)
                     if (
                         session.navigation_class in {"seek", "foreground"}
@@ -11493,6 +11738,9 @@ class PongSwapEngine:
                             record["result"] = rendered
                             record["future"] = None
                             record["transformed"] = bool(evidence.swap_applied)
+                            backfill_points = backfill_tracking.get("kps")
+                            if record["transformed"] and backfill_points is not None:
+                                record.update(gridReference=input_frame, gridLandmarks=(np.asarray(backfill_points).copy(),))
                             frame_index = int(record.get("frameIndex", -1))
                             if frame_index >= 0:
                                 session.automatic_acquisition_backfilled_frames.append(
@@ -11503,6 +11751,16 @@ class PongSwapEngine:
                         ) + (time.perf_counter() - started)
 
                 deferred_writer = None
+                from pong_adapt_motion_rate import AdaptiveMotionRate, MotionFrameStore
+                motion_rate, motion_store = AdaptiveMotionRate(), MotionFrameStore()
+                single_ladder = None
+                if (runtime.get('tiktokRestorerProfile') == 'tiktok-adapt'
+                        and parameters.get('RestorerSwitch') and ladder_rung_for(parameters.get('RestorerTypeTextSel'))):
+                    single_ladder = RestorerLadder(parameters['RestorerTypeTextSel'],
+                        ceiling=runtime.get('adaptRestorerCeiling', 'GPEN1024'),
+                        floor=runtime.get('adaptRestorerFloor', 'GPEN357'),
+                        ready=lambda model: restorer_ready(self, model))
+
                 try:
                     # Constructor validation must use the same error reporting and
                     # encoder/decoder cleanup as frame processing.
@@ -11634,7 +11892,11 @@ class PongSwapEngine:
                                 produced_seconds
                                 - played_seconds
                                 - render_ahead_ceiling_seconds(
-                                    base_seconds=lead_buffer_seconds,
+                                    # A speculative reader has no playback clock until
+                                    # promotion. Its cap must permit the whole requested
+                                    # lead or is_prepared() can never release the GPU slot.
+                                    base_seconds=max(lead_buffer_seconds, session.prebuffer_seconds)
+                                    if session.prefetch else lead_buffer_seconds,
                                     max_foreground_seconds=max(12.0, lead_buffer_seconds),
                                     foreground_pacing_wait_seconds=session.foreground_pacing_wait_seconds,
                                     active_foreground=bool(session.playback_started_at and session.activation_requested and not session.prefetch),
@@ -11698,25 +11960,48 @@ class PongSwapEngine:
                         if three_x is not None:
                             if deferred_writer is not None and deferred_writer.error is not None:
                                 raise deferred_writer.error
-                            output_frame, visible_faces = self._run_gpu_work(
-                                three_x.render, frame,
-                                priority=(10 if session.prefetch else 0),
-                                queue_cancel_event=session.stop, cancelled_value=(None, 0),
-                                work_label="three-x-frame-render")
+                            motion_enabled = three_x.responsive_adapt and three_x.quality_adaptation_enabled
+                            decision = session.multi_face_decision or {}
+                            repeat_motion = motion_enabled and motion_rate.decide(frame, fps, decision,
+                                three_x._playback_buffer(), three_x.assignments.revision,
+                                discontinuity=pts_discontinuity)
+                            three_x.motion_output_step = motion_rate.step if motion_enabled else 1
+                            if repeat_motion:
+                                output_frame = motion_store.packet()
+                                visible_faces = int(decision.get('renderedCount') or 0)
+                            else:
+                                three_x.frame_submitted_at = time.perf_counter()
+                                output_frame, visible_faces = self._run_gpu_work(
+                                    three_x.render, frame,
+                                    priority=(10 if session.prefetch else 0),
+                                    queue_cancel_event=session.stop, cancelled_value=(None, 0),
+                                    work_label="three-x-frame-render")
+                            session.multi_face_decision.update({
+                                'adaptiveOutputCadence': motion_rate.step if motion_enabled else 1,
+                                'adaptiveMotionFps': round(fps / (motion_rate.step if motion_enabled else 1), 2),
+                                'adaptiveRepeatedFrames': motion_rate.repeated})
                             if output_frame is None or session.stop.is_set():
                                 if output_frame is not None and hasattr(output_frame, "release"):
                                     output_frame.release()
                                 break
-                            session.face_detection_frames += 1
-                            if getattr(three_x, "eligibility_counts", {}).get("detectedCount", 0) > 0:
+                            session.face_detection_frames += int(not repeat_motion)
+                            if not repeat_motion and getattr(three_x, "eligibility_counts", {}).get("detectedCount", 0) > 0:
                                 session.frames_with_detected_faces += 1
-                            session.inference_frames += 1
+                            session.inference_frames += int(not repeat_motion)
                             session.exact_work_seconds += time.perf_counter() - frame_work_started
                             record = {"result": None, "future": None,
+                                "repeatMotion": repeat_motion,
+                                "gridReference": frame if visible_faces and not repeat_motion else None,
+                                "gridLandmarks": getattr(three_x, "output_landmarks", ()) if visible_faces and not repeat_motion else (),
+                                "rememberMotionFrame": motion_enabled and motion_rate.step > 1 and not repeat_motion,
                                 "transformed": visible_faces > 0,
                                 "frameIndex": int(session.frames),
                                 "timelineSeconds": float(timeline_seconds),
                                 "frameWorkSeconds": time.perf_counter() - frame_work_started}
+                            # Once a writer exists, synchronous frames must join
+                            # its queue too; otherwise they can overtake repeats.
+                            if deferred_writer is not None and isinstance(output_frame, np.ndarray):
+                                output_frame = motion_store.ready_packet(output_frame)
                             if hasattr(output_frame, "wait") and hasattr(output_frame, "release"):
                                 # Deferred readback: the ordered writer thread awaits the GPU
                                 # event and performs the encoder write while this thread
@@ -11750,7 +12035,7 @@ class PongSwapEngine:
                         verify_identity = bool(
                             session.frames % identity_interval == 0
                         )
-                        if runtime.get('frameReuseCadence') in (3, 4) and os.environ.get('PONG_ROLLING_CADENCE','1') == '1':
+                        if runtime.get('frameReuseCadence') in (2, 3, 4) and os.environ.get('PONG_ROLLING_CADENCE','1') == '1':
                             verify_identity = session.frames-last_exact_frame >= identity_interval
                         restorer_anchor_hz = max(
                             0.25,
@@ -11962,7 +12247,7 @@ class PongSwapEngine:
                             )
                         except (TypeError, ValueError, OverflowError):
                             temporal_anchor_frames = 1
-                        if runtime.get('frameReuseCadence') in (3, 4):
+                        if runtime.get('frameReuseCadence') in (2, 3, 4):
                             temporal_anchor_frames = int(runtime['frameReuseCadence'])
                         temporal_grace_frame = bool(
                             foreground_temporal_reuse
@@ -12365,7 +12650,8 @@ class PongSwapEngine:
                                     )
                                     output_future = None
                                 output_frame = None
-                        if output_frame is None and output_future is None:
+                        fresh_swap = output_frame is None and output_future is None
+                        if fresh_swap:
                             exact_work_started = time.perf_counter()
                             temporal_context.pop("fullCanonicalTransform", None)
                             temporal_context.pop("fullCanonicalPipelineSize", None)
@@ -12596,8 +12882,6 @@ class PongSwapEngine:
                                         similarity_value,
                                     )
                             frame_was_transformed = bool(frame_evidence.swap_applied)
-                            if frame_was_transformed and not session.first_transformed_frame_at:
-                                session.first_transformed_frame_at = time.time()
                             # PyAV's ndarray and the downloaded CUDA result own
                             # their storage. Retaining those arrays is safe and
                             # avoids two extra full-frame copies on every model
@@ -12889,7 +13173,15 @@ class PongSwapEngine:
                             session.reuse_work_seconds += (
                                 time.perf_counter() - frame_work_started
                             )
+                        if single_ladder is not None and frame_was_transformed:
+                            single_ladder.observe(time.perf_counter() - frame_work_started, fps, 1,
+                                playback_buffer(self, session), fresh_faces=int(fresh_swap))
+                            if restorer_ready(self, single_ladder.model):
+                                runtime['crowdRestorerModel'] = single_ladder.model
+                        guard_points = tracking_state.get("kps") if frame_was_transformed else None
                         pending_outputs.append({
+                            "gridReference": frame if guard_points is not None else None,
+                            "gridLandmarks": (np.asarray(guard_points).copy(),) if guard_points is not None else (),
                             "result": output_frame,
                             "future": output_future,
                             "transformed": frame_was_transformed,
@@ -13122,15 +13414,21 @@ class PongSwapEngine:
             if self._models is not None:
                 try:
                     reconcile = self._reconcile_idle_model_residency
+                    recent_swapper = None
+                    if not session.prefetch and session.transformed_frames:
+                        recent_swapper = session.config.get("parameters", {}).get("SwapperTypeTextSel")
+                    foreground_at = max(session.created_at, session.playback_started_at or 0.0)
                     if hasattr(self, "_gpu_worker_queue"):
                         self._run_gpu_work(
                             reconcile,
                             session.id,
+                            recent_swapper,
+                            foreground_at,
                             priority=20,
                             work_label="idle-model-reconcile",
                         )
                     else:
-                        reconcile(session.id)
+                        reconcile(session.id, recent_swapper, foreground_at)
                 except Exception:
                     pass
             self._schedule_spool_cleanup(
