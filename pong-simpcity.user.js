@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pong SimpCity AI Scraper
 // @namespace    https://odiac22.github.io/pong/
-// @version      1.15.3
+// @version      1.15.4
 // @description  Streams direct creator handles immediately, then uses local AI only for ambiguous SimpCity post text.
 // @match        https://simpcity.cr/threads/*
 // @match        https://www.simpcity.cr/threads/*
@@ -45,13 +45,17 @@
   if (!isSimpCityHost(location.hostname) || !/^\/(?:threads|tags|search|forums)\//i.test(location.pathname)) return;
 
   const PAGE_CONCURRENCY = 2;
-  const SCRIPT_VERSION = '1.15.3';
+  const SCRIPT_VERSION = '1.15.4';
   const FORUM_CREATOR_CONCURRENCY = 3;
   // Use a conservative source pace. The PC worker still delegates
   // to the server's shared adaptive limiter, so both Recall channels remain
   // globally coordinated and back off on 403/429 responses.
   const SIMPCITY_REQUEST_GAP_MS = 1200;
   const SIMPCITY_RATE_LIMIT_PAUSE_MS = 60_000;
+  // SimpCity answers a too-fast crawl with a "Verify you are human" page.
+  // Recall never solves or dodges it: every worker cools down together and
+  // retries the same page afterwards instead of skipping it.
+  const SIMPCITY_CHALLENGE_PAUSE_MS = 180_000;
   const AI_BATCH_SIZE = 10;
   const AI_CONCURRENCY = 2;
   const MAX_LINKED_THREADS = 24;
@@ -75,6 +79,9 @@
           channel: Number(globalThis.PONG_SIMPCITY_CHANNEL || 1)
         }, 10000);
         if (Number(permit?.waitMs) > 0) await delay(Number(permit.waitMs));
+        // Honor a human-check cooldown this worker just saw even if the
+        // server has not recorded it yet.
+        if (simpCityRateLimitUntil > Date.now()) await delay(simpCityRateLimitUntil - Date.now());
         return;
       } catch (error) {
         diagnostic('Shared PC pacing unavailable; using local pacing', error?.message || String(error));
@@ -111,6 +118,17 @@
       }, 10000).catch(() => {});
     }
     return true;
+  };
+
+  const isSimpCityChallenge = html => /<title\b[^>]*>[^<]*(?:ddos.guard|checking your browser|just a moment)|verify you are human|\/captcha\?id=/i.test(String(html || ''));
+  const noteSimpCityChallenge = (where = '') => {
+    simpCityRateLimitUntil = Math.max(simpCityRateLimitUntil, Date.now() + SIMPCITY_CHALLENGE_PAUSE_MS);
+    diagnostic('SimpCity human check shown; cooling down', `pause=${SIMPCITY_CHALLENGE_PAUSE_MS}ms; ${where}`);
+    if (globalThis.PONG_PC_BACKGROUND_CONTEXT) {
+      void sendToPong('/simpcity/source/rate-limit', {
+        durationMs: SIMPCITY_CHALLENGE_PAUSE_MS
+      }, 10000).catch(() => {});
+    }
   };
 
   const terminalPongServerError = error => {
@@ -336,14 +354,19 @@
         const html = String(response.responseText || '');
         pageTimeouts.observe(performance.now() - started);
         if (!/<(?:article|div)\b[^>]*class=["'][^"']*\bmessage\b/i.test(html)) {
-          if (/<title\b[^>]*>[^<]*(?:ddos.guard|checking your browser|just a moment)/i.test(html)) {
+          if (isSimpCityChallenge(html)) {
+            noteSimpCityChallenge(`page=${pageNumber}; attempt ${attempt}`);
             throw Object.assign(new Error('Site access check blocked the artist page'), { siteBlocked: true });
           }
           throw new Error('page contained no posts');
         }
         return html;
       } catch (userscriptError) {
-        if (userscriptError?.siteBlocked) throw userscriptError;
+        if (userscriptError?.siteBlocked) {
+          if (attempt >= 4) throw userscriptError;
+          lastError = userscriptError.message;
+          continue;
+        }
         lastError = userscriptError?.message || String(userscriptError);
         if (noteSimpCityRateLimit(userscriptError)) continue;
       }
@@ -355,14 +378,19 @@
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const html = await response.text();
         if (!/<(?:article|div)\b[^>]*class=["'][^"']*\bmessage\b/i.test(html)) {
-          if (/<title\b[^>]*>[^<]*(?:ddos.guard|checking your browser|just a moment)/i.test(html)) {
+          if (isSimpCityChallenge(html)) {
+            noteSimpCityChallenge(`page=${pageNumber}; attempt ${attempt}`);
             throw Object.assign(new Error('Site access check blocked the artist page'), { siteBlocked: true });
           }
           throw new Error('page contained no posts');
         }
         return html;
       } catch (nativeError) {
-        if (nativeError?.siteBlocked) throw nativeError;
+        if (nativeError?.siteBlocked) {
+          if (attempt >= 4) throw nativeError;
+          lastError = nativeError.message;
+          continue;
+        }
         lastError = `${lastError}; ${nativeError?.message || nativeError}`;
         noteSimpCityRateLimit(nativeError);
       }
@@ -383,6 +411,12 @@
         });
         const html = String(response.responseText || '');
         pageTimeouts.observe(performance.now() - started);
+        if (isSimpCityChallenge(html)) {
+          // A tab would only meet the same human check; cool down and retry.
+          noteSimpCityChallenge(`search page=${pageNumber}; attempt ${attempt}`);
+          lastError = 'Site access check (human verification) is cooling down';
+          continue;
+        }
         if (!/href=["'][^"']*\/threads\//i.test(html)) throw new Error('page contained no thread results');
         return { html, url: String(response.finalUrl || url) };
       } catch (error) {
