@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pong SimpCity AI Scraper
 // @namespace    https://odiac22.github.io/pong/
-// @version      1.14.0
+// @version      1.15.3
 // @description  Streams direct creator handles immediately, then uses local AI only for ambiguous SimpCity post text.
 // @match        https://simpcity.cr/threads/*
 // @match        https://www.simpcity.cr/threads/*
@@ -45,7 +45,7 @@
   if (!isSimpCityHost(location.hostname) || !/^\/(?:threads|tags|search|forums)\//i.test(location.pathname)) return;
 
   const PAGE_CONCURRENCY = 2;
-  const SCRIPT_VERSION = '1.14.0';
+  const SCRIPT_VERSION = '1.15.3';
   const FORUM_CREATOR_CONCURRENCY = 3;
   // Use a conservative source pace. The PC worker still delegates
   // to the server's shared adaptive limiter, so both Recall channels remain
@@ -86,10 +86,10 @@
     if (slot > now) await delay(slot - now);
   };
   const waitForDiscoveryCapacity = async channel => {
-    // Artist Lookup channel 3 is browser-driven but must still honor Pong's
-    // five-artist unseen buffer. Recall 1/2 browser runs retain their legacy
-    // behavior; PC background runs continue using the shared permit.
-    if (!globalThis.PONG_PC_BACKGROUND_CONTEXT && Number(channel) !== 3) return;
+    // Recall 1/2 traverse all requested listing pages independently of what
+    // the player has watched. Network pacing and worker counts remain bounded.
+    // Keep the separate Artist Lookup queue's interactive buffer policy.
+    if (Number(channel) !== 3) return;
     while (true) {
       const permit = await sendToPong('/simpcity/discovery/permit', { channel }, 10000);
       const unseen = Math.max(0, Number(permit?.unseen || 0));
@@ -149,9 +149,9 @@
               diagnostic('Tampermonkey response', `${endpoint}${pathname}; HTTP ${response.status}; ok=${successful}`);
               if (successful) resolve(data);
               else {
-                const error = new Error(data.error || `HTTP ${response.status}`);
+                const error = new Error(data.error || `POST ${pathname} returned HTTP ${response.status}`);
                 error.status = response.status;
-                error.serverResponse = Boolean(data.error);
+                error.serverResponse = Boolean(data.error) || (response.status >= 400 && response.status < 500);
                 reject(error);
               }
             },
@@ -184,9 +184,9 @@
         const data = await response.json().catch(() => ({}));
         diagnostic('Browser fetch response', `${endpoint}${pathname}; HTTP ${response.status}; ok=${data.ok !== false}`);
         if (response.ok && data.ok !== false) return data;
-        const responseError = new Error(data.error || `HTTP ${response.status}`);
+        const responseError = new Error(data.error || `POST ${pathname} returned HTTP ${response.status}`);
         responseError.status = response.status;
-        responseError.serverResponse = Boolean(data.error);
+        responseError.serverResponse = Boolean(data.error) || (response.status >= 400 && response.status < 500);
         if (terminalPongServerError(responseError)) throw responseError;
         lastError = responseError.message;
       } catch (error) {
@@ -270,7 +270,6 @@
       url.hostname = 'simpcity.cr';
       url.pathname = `/threads/${match[1]}/`;
       url.search = '';
-      url.searchParams.set('order', 'reaction_score');
       url.hash = '';
       return url.toString();
     } catch (_) { return ''; }
@@ -293,6 +292,16 @@
   };
   const uniqueObjects = (items, keyFn) => [...new Map(items.filter(Boolean).map(item => [keyFn(item), item])).values()];
 
+  function createPageTimeouts() {
+    let latency = 5000;
+    return {
+      budget(attempt = 1) {
+        return Math.min(60000, Math.max(12000, latency * 4) * Math.min(4, attempt));
+      },
+      observe(ms) { latency = latency * 0.75 + ms * 0.25; }
+    };
+  }
+  const pageTimeouts = createPageTimeouts();
   const userscriptRequest = options => new Promise((resolve, reject) => {
     const modernRequest = globalThis.GM?.xmlHttpRequest;
     const legacyRequest = globalThis.GM_xmlhttpRequest;
@@ -319,31 +328,41 @@
         // Tampermonkey owns this request outside the page lifecycle, so work
         // is much less likely to stall when Firefox is backgrounded on Android.
         await paceSimpCityRequest();
+        const started = performance.now();
         const response = await userscriptRequest({
-          method: 'GET', url, timeout: 30000, anonymous: false,
+          method: 'GET', url, timeout: pageTimeouts.budget(attempt), anonymous: false,
           headers: { Accept: 'text/html,application/xhtml+xml' }
         });
         const html = String(response.responseText || '');
+        pageTimeouts.observe(performance.now() - started);
         if (!/<(?:article|div)\b[^>]*class=["'][^"']*\bmessage\b/i.test(html)) {
+          if (/<title\b[^>]*>[^<]*(?:ddos.guard|checking your browser|just a moment)/i.test(html)) {
+            throw Object.assign(new Error('Site access check blocked the artist page'), { siteBlocked: true });
+          }
           throw new Error('page contained no posts');
         }
         return html;
       } catch (userscriptError) {
+        if (userscriptError?.siteBlocked) throw userscriptError;
         lastError = userscriptError?.message || String(userscriptError);
         if (noteSimpCityRateLimit(userscriptError)) continue;
       }
       try {
         await paceSimpCityRequest();
         const response = await fetch(url, {
-          credentials: 'include', cache: 'no-store', redirect: 'follow'
+          credentials: 'include', cache: 'no-store', redirect: 'follow', signal: AbortSignal.timeout(Math.ceil(pageTimeouts.budget(attempt)))
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const html = await response.text();
         if (!/<(?:article|div)\b[^>]*class=["'][^"']*\bmessage\b/i.test(html)) {
+          if (/<title\b[^>]*>[^<]*(?:ddos.guard|checking your browser|just a moment)/i.test(html)) {
+            throw Object.assign(new Error('Site access check blocked the artist page'), { siteBlocked: true });
+          }
           throw new Error('page contained no posts');
         }
         return html;
       } catch (nativeError) {
+        if (nativeError?.siteBlocked) throw nativeError;
         lastError = `${lastError}; ${nativeError?.message || nativeError}`;
         noteSimpCityRateLimit(nativeError);
       }
@@ -357,20 +376,45 @@
     for (let attempt = 1; attempt <= 4; attempt++) {
       try {
         await paceSimpCityRequest();
+        const started = performance.now();
         const response = await userscriptRequest({
-          method: 'GET', url, timeout: 30000, anonymous: false,
+          method: 'GET', url, timeout: pageTimeouts.budget(attempt), anonymous: false,
           headers: { Accept: 'text/html,application/xhtml+xml' }
         });
         const html = String(response.responseText || '');
+        pageTimeouts.observe(performance.now() - started);
         if (!/href=["'][^"']*\/threads\//i.test(html)) throw new Error('page contained no thread results');
         return { html, url: String(response.finalUrl || url) };
       } catch (error) {
         lastError = error?.message || String(error);
         if (noteSimpCityRateLimit(error)) continue;
       }
+      if (globalThis.PONG_PC_BACKGROUND_CONTEXT && globalThis.PONG_SIMPCITY_WORKER_ID) {
+        // A fetch cannot execute the site's normal access-check navigation.
+        // Let one temporary tab in this same private browser load it normally.
+        // Captchas/login that remain blocked are reported, never bypassed.
+        diagnostic('Search page navigation recovery', `page=${pageNumber}; attempt ${attempt}/4`);
+        try {
+          return await sendToPong('/simpcity/listing-page', {
+            channel: globalThis.PONG_SIMPCITY_CHANNEL,
+            workerId: globalThis.PONG_SIMPCITY_WORKER_ID, url
+          // Two listing requests may share the serialized navigation lane.
+          }, 110000);
+        } catch (recoveryError) {
+          // One slow/blocked recovery must not end the whole Recall run:
+          // back off and try the page again. Expired searches and stopped
+          // workers are final.
+          const message = recoveryError?.message || String(recoveryError);
+          if (/search expired|no longer active/i.test(message) || attempt >= 4) throw recoveryError;
+          lastError = `${lastError}; ${message}`;
+          diagnostic('Search page navigation recovery failed', `page=${pageNumber}; attempt ${attempt}/4; ${message}`);
+          await delay(15000 * attempt);
+          continue;
+        }
+      }
       try {
         await paceSimpCityRequest();
-        const response = await fetch(url, { credentials: 'include', cache: 'no-store', redirect: 'follow' });
+        const response = await fetch(url, { credentials: 'include', cache: 'no-store', redirect: 'follow', signal: AbortSignal.timeout(Math.ceil(pageTimeouts.budget(attempt))) });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const html = await response.text();
         if (!/href=["'][^"']*\/threads\//i.test(html)) throw new Error('page contained no thread results');
@@ -802,6 +846,7 @@
           return;
         }
       }
+      let traversalError = null;
       let listingHtml = '';
       let initialThreads = [];
       if (listingRootUrl) {
@@ -917,7 +962,7 @@
           if (AI_CONCURRENCY <= 1 || lane === 'creator-entry') slot = 0;
           else if (lane === 'creator-background') slot = 1 + (slotIndex++ % (AI_CONCURRENCY - 1));
           else slot = slotIndex++ % AI_CONCURRENCY;
-          const task = aiSlots[slot] = aiSlots[slot].then(async () => {
+          const task = aiSlots[slot].then(async () => {
             if (prerequisite) await prerequisite;
             const result = await sendToPong('/simpcity/extract-creators', {
               id: scrapeId, channel, posts: batch, orderedPair, allowExisting
@@ -934,10 +979,17 @@
             serverAlbumCount = Math.max(serverAlbumCount, Number(result?.totals?.albums || 0));
             update();
           });
+          aiSlots[slot] = task.catch(error => {
+            traversalError ||= error;
+          });
           aiTasks.push(task);
           queuedTasks.push(task);
         }
-        return Promise.all(queuedTasks);
+        const submitted = Promise.all(queuedTasks);
+        // Some publishers stream in the background. Record failures even when
+        // their caller does not await this group; dependent callers still reject.
+        submitted.catch(error => { traversalError ||= error; });
+        return submitted;
       };
       const pageCountFromHtml = html => {
         const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -945,19 +997,35 @@
           .map(anchor => Number(anchor.getAttribute('href')?.match(/page-(\d+)/i)?.[1] || 1));
         return Math.max(1, ...pages);
       };
+      const shuffledPages = count => {
+        const pages = Array.from({ length: count }, (_, index) => index + 1);
+        for (let i = pages.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [pages[i], pages[j]] = [pages[j], pages[i]];
+        }
+        return pages;
+      };
+      const readArtistPage = async (threadUrl, page, firstHtml) => {
+        if (page === 1) return { page, url: threadUrl, html: firstHtml };
+        const url = new URL(threadUrl);
+        url.pathname = url.pathname.replace(/\/?$/, '/page-' + page);
+        return { page, url: url.href, html: await fetchSimpCityPage(url.href, page) };
+      };
       const scanThread = async ({ url: threadUrl, depth, maxPages = 0, atomic = false, deferSubmit = false, streamFirstPage = false, followLinkedThreads = true, onEntryComplete = null }, currentHtml = '') => {
         if (!isCurrentRun()) throw Object.assign(new Error('This scrape was superseded'), { status: 409 });
         const firstHtml = currentHtml || await fetchSimpCityPage(threadUrl, 1);
         const discoveredPages = pageCountFromHtml(firstHtml);
         const depthLimitedPages = depth ? Math.min(discoveredPages, MAX_LINKED_THREAD_PAGES) : discoveredPages;
         const threadPages = maxPages > 0 ? Math.min(depthLimitedPages, maxPages) : depthLimitedPages;
+        const order = shuffledPages(threadPages);
         totalPages += threadPages;
+        const entry = await readArtistPage(threadUrl, order[0], firstHtml);
         const collectedPosts = [];
-        const firstPosts = extractPostPayloads(firstHtml, 1, threadUrl);
+        const firstPosts = extractPostPayloads(entry.html, entry.page, entry.url);
         const submitPosts = posts => atomic ? collectedPosts.push(...posts) : queuePosts(posts, depth);
         submitPosts(firstPosts);
         if (atomic && streamFirstPage && firstPosts.length) {
-          // Publish from page 1 immediately; deeper pages enrich the same
+          // Publish from the first shuffled page. Later pages enrich the same
           // creator bundle instead of blocking time-to-first-artist.
           const probePosts = [{
             postId: `thread-title-${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -980,13 +1048,11 @@
         }
         pagesFetched++;
         update();
-        for (let start = 2; start <= threadPages; start += PAGE_CONCURRENCY) {
-          const pages = Array.from({ length: PAGE_CONCURRENCY }, (_, i) => start + i).filter(page => page <= threadPages);
-          const fetched = await Promise.all(pages.map(async page => {
-            const pageUrl = new URL(threadUrl);
-            pageUrl.pathname = `${pageUrl.pathname.replace(/\/$/, '')}/page-${page}`;
-            return { page, url: pageUrl.href, html: await fetchSimpCityPage(pageUrl.href, page) };
-          }));
+        for (let start = 1; start < order.length; start += PAGE_CONCURRENCY) {
+          const pages = order.slice(start, start + PAGE_CONCURRENCY);
+          const results = await Promise.allSettled(pages.map(page => readArtistPage(threadUrl, page, firstHtml)));
+          const fetched = results.filter(result => result.status === 'fulfilled').map(result => result.value);
+          const failed = results.find(result => result.status === 'rejected');
           for (const item of fetched) {
             const pagePosts = extractPostPayloads(item.html, item.page, item.url);
             submitPosts(pagePosts);
@@ -1009,6 +1075,7 @@
             }
             pagesFetched++;
           }
+          if (failed) throw failed.reason;
           update();
         }
         if (atomic && collectedPosts.length) {
@@ -1093,8 +1160,10 @@
         const firstHtml = currentHtml || await fetchSimpCityPage(threadUrl, 1);
         const discoveredPages = pageCountFromHtml(firstHtml);
         const threadPages = depth ? Math.min(discoveredPages, MAX_LINKED_THREAD_PAGES) : discoveredPages;
+        const order = shuffledPages(threadPages);
         totalPages += threadPages;
-        const posts = extractPostPayloads(firstHtml, 1, threadUrl);
+        const entry = await readArtistPage(threadUrl, order[0], firstHtml);
+        const posts = extractPostPayloads(entry.html, entry.page, entry.url);
         let processingChain = Promise.resolve();
         const processPage = async pagePosts => {
           // A linked thread's unattributed media belongs to that thread itself.
@@ -1128,18 +1197,19 @@
         queuePage(posts);
         pagesFetched++;
         update();
-        for (let start = 2; start <= threadPages; start += PAGE_CONCURRENCY) {
-          const pages = Array.from({ length: PAGE_CONCURRENCY }, (_, index) => start + index)
-            .filter(page => page <= threadPages);
-          const fetched = await Promise.all(pages.map(async page => {
-            const pageUrl = new URL(threadUrl);
-            pageUrl.pathname = `${pageUrl.pathname.replace(/\/$/, '')}/page-${page}`;
-            return { page, url: pageUrl.href, html: await fetchSimpCityPage(pageUrl.href, page) };
-          }));
+        for (let start = 1; start < order.length; start += PAGE_CONCURRENCY) {
+          const pages = order.slice(start, start + PAGE_CONCURRENCY);
+          const results = await Promise.allSettled(pages.map(page => readArtistPage(threadUrl, page, firstHtml)));
+          const fetched = results.filter(result => result.status === 'fulfilled').map(result => result.value);
+          const failed = results.find(result => result.status === 'rejected');
           for (const item of fetched) {
             const pagePosts = extractPostPayloads(item.html, item.page, item.url);
             posts.push(...pagePosts);
             queuePage(pagePosts);
+          }
+          if (failed) {
+            await processingChain;
+            throw failed.reason;
           }
           pagesFetched += fetched.length;
           update();
@@ -1157,13 +1227,14 @@
         const listingContentThreads = [];
         const completedCreatorIndexes = new Set();
         const creatorWaiters = [];
+        let artistBlock = null;
         let creatorCursor = 0;
         let nextCreatorCheckpoint = 0;
         let resumeCheckpointChain = Promise.resolve();
         const listingNeedsCreatorScan = listingIsForum || listingIsSearch;
         const listingIsArtistLookup = listingIsSearch && Boolean(artistLookupQuery);
         let listingDiscoveryComplete = !listingNeedsCreatorScan;
-        let creatorEntryTurn = Promise.resolve();
+
         const wakeCreatorWorkers = () => {
           while (creatorWaiters.length) creatorWaiters.shift()();
         };
@@ -1173,9 +1244,9 @@
             while (
               listingNeedsCreatorScan &&
               isCurrentRun() &&
-              nextCreatorCheckpoint < requiredCreatorCount
+              !artistBlock && nextCreatorCheckpoint < requiredCreatorCount
             ) await delay(250);
-            if (isCurrentRun()) await saveResumeCursor(cursorUrl);
+            if (isCurrentRun() && !artistBlock) await saveResumeCursor(cursorUrl);
           });
           return resumeCheckpointChain;
         };
@@ -1228,7 +1299,7 @@
         void checkpointListingCursor(location.href, listingContentThreads.length);
         const creatorWorkers = listingNeedsCreatorScan
           ? Array.from({ length: FORUM_CREATOR_CONCURRENCY }, async () => {
-            while (isCurrentRun()) {
+            while (isCurrentRun() && !artistBlock) {
               if (creatorCursor >= listingContentThreads.length) {
                 if (listingDiscoveryComplete) return;
                 await waitForCreatorWork();
@@ -1244,41 +1315,35 @@
                 continue;
               }
               if (isCurrentRun()) {
-                status.textContent = `Pong ${channel}: creator ${index + 1}/${Math.max(index + 1, listingContentThreads.length)} · discovering more listings`;
+                status.textContent = `Pong ${channel}: creator ${index + 1}/${Math.max(index + 1, listingContentThreads.length)} · scanning artist pages`;
               }
-              const priorEntryTurn = creatorEntryTurn;
-              let releaseEntryTurn;
-              let entryTurnReleased = false;
-              creatorEntryTurn = new Promise(resolve => { releaseEntryTurn = resolve; });
-              await priorEntryTurn;
-              const releaseAfterEntry = entryTask => {
-                entryTurnReleased = true;
-                Promise.resolve(entryTask).finally(releaseEntryTurn);
-              };
               try {
                 const completedPosts = await scanThread({
                   url: threadUrl,
                   depth: 0,
-                  // Exact artist matches retain complete pagination. Page 1 is
-                  // still streamed immediately, so coverage does not delay the
-                  // first playable bundle.
+                  // Visit every page of each matched artist.
                   maxPages: 0,
                   atomic: true,
                   deferSubmit: true,
                   streamFirstPage: true,
                   followLinkedThreads: !listingIsArtistLookup,
-                  onEntryComplete: releaseAfterEntry
+                  onEntryComplete: null
                 });
                 completeCreatorScan(index, completedPosts, threadUrl);
               } catch (error) {
+                if (error?.siteBlocked || /failed after retries/i.test(error?.message || String(error))) {
+                  artistBlock = error;
+                  traversalError = error;
+                  wakeCreatorWorkers();
+                  return;
+                }
                 diagnostic('Creator thread failed', `index=${index + 1}; url=${threadUrl}; ${error?.message || error}`);
                 completeCreatorScan(index);
-              } finally {
-                if (!entryTurnReleased) releaseEntryTurn();
               }
             }
           })
           : [];
+        try {
         if (listingIsArtistLookup) {
           // The authenticated XenForo submission already returned the exact
           // artist result page. Searching its historical pagination repeats
@@ -1290,22 +1355,29 @@
           const seenListingPages = new Set([listingPageIdentity(location.href)]);
           const pendingListingPages = listingContinuationUrls(listingHtml, location.href, listingRootUrl)
             .filter(pageUrl => !seenListingPages.has(listingPageIdentity(pageUrl)));
-          while (pendingListingPages.length && isCurrentRun()) {
+          while (pendingListingPages.length && isCurrentRun() && !artistBlock) {
             await waitForDiscoveryCapacity(channel);
             const batchUrls = pendingListingPages.splice(0, PAGE_CONCURRENCY);
             batchUrls.forEach(pageUrl => seenListingPages.add(listingPageIdentity(pageUrl)));
             const pages = await Promise.all(batchUrls.map(async pageUrl => {
-              const fetched = await fetchSimpCityListingPage(pageUrl, listingPageNumber(pageUrl));
-              return { url: fetched.url || pageUrl, html: fetched.html };
+              try {
+                const fetched = await fetchSimpCityListingPage(pageUrl, listingPageNumber(pageUrl));
+                return { url: fetched.url || pageUrl, html: fetched.html };
+              } catch (error) { return { url: pageUrl, error }; }
             }));
-            listingPagesFetched += pages.length;
-            for (const page of pages) {
+            const failedPage = pages.find(page => page.error);
+            listingPagesFetched += pages.filter(page => !page.error).length;
+            for (const page of pages.filter(page => !page.error)) {
               queueListingThreads(listingThreadUrls(page.html, page.url));
               for (const continuation of listingContinuationUrls(page.html, page.url, listingRootUrl)) {
                 const identity = listingPageIdentity(continuation);
                 if (!identity || seenListingPages.has(identity) || pendingListingPages.some(item => listingPageIdentity(item) === identity)) continue;
                 pendingListingPages.push(continuation);
               }
+            }
+            if (failedPage) {
+              await checkpointListingCursor(failedPage.url, listingContentThreads.length);
+              throw failedPage.error;
             }
             if (pages.length) void checkpointListingCursor(
               pages[pages.length - 1].url,
@@ -1318,17 +1390,24 @@
           }
         } else {
           const resumeListingPage = listingPageNumber(location.href);
-          for (let start = Math.max(2, resumeListingPage + 1); start <= pageTotal; start += PAGE_CONCURRENCY) {
+          for (let start = Math.max(2, resumeListingPage + 1); start <= pageTotal && !artistBlock; start += PAGE_CONCURRENCY) {
             await waitForDiscoveryCapacity(channel);
             const pageNumbers = Array.from({ length: PAGE_CONCURRENCY }, (_, index) => start + index)
               .filter(page => page <= pageTotal);
             const pages = await Promise.all(pageNumbers.map(async page => {
               const url = listingPageUrl(listingRootUrl, page);
-              const fetched = await fetchSimpCityListingPage(url, page);
-              return { url: fetched.url || url, html: fetched.html };
+              try {
+                const fetched = await fetchSimpCityListingPage(url, page);
+                return { url: fetched.url || url, html: fetched.html };
+              } catch (error) { return { url, error }; }
             }));
-            listingPagesFetched += pages.length;
-            pages.forEach(page => queueListingThreads(listingThreadUrls(page.html, page.url)));
+            const failedPage = pages.find(page => page.error);
+            listingPagesFetched += pages.filter(page => !page.error).length;
+            pages.filter(page => !page.error).forEach(page => queueListingThreads(listingThreadUrls(page.html, page.url)));
+            if (failedPage) {
+              await checkpointListingCursor(failedPage.url, listingContentThreads.length);
+              throw failedPage.error;
+            }
             if (pages.length) void checkpointListingCursor(
               pages[pages.length - 1].url,
               listingContentThreads.length
@@ -1338,18 +1417,22 @@
             }
           }
         }
+        } catch (error) {
+          traversalError = error;
+          diagnostic('Listing traversal paused', error?.message || String(error));
+        } finally {
         if (listingNeedsCreatorScan) {
           listingDiscoveryComplete = true;
           wakeCreatorWorkers();
           await Promise.all(creatorWorkers);
           await resumeCheckpointChain;
         }
+        }
       } else if (multiEnabled) {
         // Multi is a thread-collection crawl, not a creator-name expansion.
         // Each discovered thread gets its own ordered paperclip, including
         // rules and megathreads that ordinary creator traversal excludes.
-        // Fetch the canonical reaction-sorted first page even when the open tab
-        // used SimpCity's default ordering.
+        // Fetch the canonical listing to discover the page count.
         await scanMultiThread({ url: first.href, depth: 0 });
       } else if (rootIsSinglePageThread) {
         totalPages = 1;
@@ -1366,15 +1449,17 @@
           atomic: true,
           streamFirstPage: true,
           followLinkedThreads: false
-        }, currentPage === 1 ? document.documentElement.outerHTML : '');
+        }, currentPage === 1 && !new URL(location.href).searchParams.has('order') ? document.documentElement.outerHTML : '');
       }
       await Promise.allSettled(linkedThreadTasks);
-      await Promise.all(aiTasks);
+      await Promise.allSettled(aiTasks);
       await sendToPong('/simpcity/recall', {
         id: scrapeId, channel, schema: 'pong-simpcity-ai-v1', threadUrl: first.href,
         names: [...names.values()].slice(0, 1000), albums: [...albums.values()], aiExtracted: true
       }, 15000);
-      if (isCurrentRun()) status.textContent = `Pong ${channel}: ${names.size} immediate creators · ${listingPagesFetched || pagesFetched} source pages · remaining AI streams to Recall`;
+      if (isCurrentRun() && traversalError) {
+        status.textContent = `Pong ${channel} failed: ${traversalError.message || traversalError} · discovered results saved; resume remaining pages`;
+      } else if (isCurrentRun()) status.textContent = `Pong ${channel}: ${names.size} immediate creators · ${listingPagesFetched || pagesFetched} source pages · remaining AI streams to Recall`;
     } catch (error) {
       if (isCurrentRun()) status.textContent = `Pong ${channel} failed: ${error?.message || error}`;
     }
